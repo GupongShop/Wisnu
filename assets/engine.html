@@ -1,0 +1,145 @@
+<!doctype html>
+<html><head><meta charset="utf-8"></head><body>
+<script>
+const send = o => { try { Engine.postMessage(JSON.stringify(o)); } catch (e) {} };
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+let pyodide = null, pyPromise = null;
+
+// Hilangkan import/export (agar kode bergaya Node/ESM bisa diparse) tanpa mengubah jumlah baris.
+function prep(code) {
+  code = code.replace(/^#!.*/, '');
+  code = code.replace(/import\.meta/g, '({})');
+  code = code.replace(/^[ \t]*import\s+(?:[\w*${}\s,]+?\s+from\s+)?['"][^'"]+['"]\s*(?:assert\s*\{[^}]*\})?\s*;?/gm, m => m.replace(/[^\n]/g, ' '));
+  code = code.replace(/^[ \t]*export\s*\{[^}]*\}\s*(?:from\s*['"][^'"]+['"])?\s*;?/gm, m => m.replace(/[^\n]/g, ' '));
+  code = code.replace(/^([ \t]*)export\s+default\s+/gm, '$1');
+  code = code.replace(/^([ \t]*)export\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/gm, '$1');
+  return code;
+}
+
+// ---------- Cek syntax JavaScript / Node.js ----------
+function checkJS(id, code) {
+  let err = null;
+  const h = e => { err = { message: e.message, line: e.lineno, col: e.colno }; e.preventDefault(); };
+  window.addEventListener('error', h);
+  const s = document.createElement('script');
+  s.text = 'async function __cg_check(){\n' + prep(code) + '\n}';
+  try { document.head.appendChild(s); } catch (e) { err = { message: String(e), line: 2, col: 0 }; }
+  s.remove();
+  window.removeEventListener('error', h);
+  if (err) {
+    const msg = String(err.message || 'SyntaxError').replace(/^Uncaught\s*/, '');
+    send({ id, type: 'result', ok: false, line: Math.max(1, (err.line || 2) - 1), col: err.col || 0, message: msg });
+  } else {
+    send({ id, type: 'result', ok: true });
+  }
+}
+
+// ---------- Jalankan JavaScript / Node.js (mode browser) ----------
+class EventEmitter {
+  constructor() { this._e = {}; }
+  on(n, f) { (this._e[n] = this._e[n] || []).push(f); return this; }
+  addListener(n, f) { return this.on(n, f); }
+  once(n, f) { const w = (...a) => { this.off(n, w); f(...a); }; return this.on(n, w); }
+  off(n, f) { this._e[n] = (this._e[n] || []).filter(x => x !== f); return this; }
+  emit(n, ...a) { (this._e[n] || []).slice().forEach(f => f(...a)); return (this._e[n] || []).length > 0; }
+}
+
+async function runJS(id, code) {
+  const out = (t, k) => send({ id, type: 'out', kind: k || 'log', text: String(t) });
+  const fmt = v => {
+    if (typeof v === 'string') return v;
+    try {
+      if (v instanceof Error) return v.stack || String(v);
+      if (typeof v === 'object' && v !== null) return JSON.stringify(v, null, 2);
+      return String(v);
+    } catch (e) { return String(v); }
+  };
+  const con = {};
+  ['log', 'info', 'debug', 'table', 'dir'].forEach(k => con[k] = (...a) => out(a.map(fmt).join(' '), 'log'));
+  con.warn = (...a) => out(a.map(fmt).join(' '), 'warn');
+  con.error = (...a) => out(a.map(fmt).join(' '), 'error');
+  const proc = {
+    argv: ['node', 'main.js'], env: {}, platform: 'android', version: 'v-browser',
+    cwd: () => '/', exit: () => { throw new Error('process.exit() dipanggil'); },
+    stdout: { write: s => out(String(s).replace(/\n$/, ''), 'log') },
+    stderr: { write: s => out(String(s).replace(/\n$/, ''), 'warn') },
+    nextTick: (f, ...a) => Promise.resolve().then(() => f(...a)),
+    on: () => proc
+  };
+  const mod = { exports: {} };
+  const req = name => {
+    if (name === 'util' || name === 'node:util') return { inspect: fmt, format: (...a) => a.map(fmt).join(' ') };
+    if (name === 'events' || name === 'node:events') { EventEmitter.EventEmitter = EventEmitter; return EventEmitter; }
+    throw new Error("Modul '" + name + "' belum didukung di mode browser (hanya util & events).");
+  };
+  window.onerror = (m) => { out(m, 'error'); return true; };
+  window.onunhandledrejection = e => out('Unhandled rejection: ' + fmt(e.reason), 'error');
+  try {
+    const fn = new AsyncFunction('console', 'process', 'require', 'module', 'exports', prep(code));
+    await fn(con, proc, req, mod, mod.exports);
+    send({ id, type: 'result', ok: true });
+  } catch (e) {
+    out(e && e.stack ? e.stack : String(e), 'error');
+    send({ id, type: 'result', ok: false });
+  }
+}
+
+// ---------- Python lewat Pyodide ----------
+function ensurePy() {
+  if (pyodide) return Promise.resolve(pyodide);
+  if (!pyPromise) {
+    send({ id: 0, type: 'status', py: 'loading' });
+    pyPromise = new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js';
+      s.onload = async () => {
+        try { pyodide = await loadPyodide(); send({ id: 0, type: 'status', py: 'ready' }); res(pyodide); }
+        catch (e) { rej(e); }
+      };
+      s.onerror = () => rej(new Error('Gagal memuat Pyodide. Periksa koneksi internet.'));
+      document.head.appendChild(s);
+    }).catch(e => {
+      pyPromise = null;
+      send({ id: 0, type: 'status', py: 'error', message: String(e.message || e) });
+      throw e;
+    });
+  }
+  return pyPromise;
+}
+function warmPy() { ensurePy().then(() => {}).catch(() => {}); }
+
+async function checkPy(id, code) {
+  try {
+    const py = await ensurePy();
+    py.globals.set('__src', code);
+    const r = py.runPython(
+      'import json\n' +
+      'try:\n' +
+      '    compile(__src, "<file>", "exec")\n' +
+      '    __r = json.dumps({"ok": True})\n' +
+      'except SyntaxError as e:\n' +
+      '    __r = json.dumps({"ok": False, "line": e.lineno or 1, "col": e.offset or 0, "message": e.msg})\n' +
+      '__r'
+    );
+    send(Object.assign({ id, type: 'result' }, JSON.parse(r)));
+  } catch (e) {
+    send({ id, type: 'result', ok: false, unavailable: true, message: String(e.message || e) });
+  }
+}
+
+async function runPy(id, code) {
+  try {
+    const py = await ensurePy();
+    py.setStdout({ batched: s => send({ id, type: 'out', kind: 'log', text: s }) });
+    py.setStderr({ batched: s => send({ id, type: 'out', kind: 'warn', text: s }) });
+    py.setStdin({ stdin: () => undefined });
+    try { await py.loadPackagesFromImports(code); } catch (e) {}
+    await py.runPythonAsync(code);
+    send({ id, type: 'result', ok: true });
+  } catch (e) {
+    send({ id, type: 'out', kind: 'error', text: String(e.message || e) });
+    send({ id, type: 'result', ok: false });
+  }
+}
+</script>
+</body></html>
